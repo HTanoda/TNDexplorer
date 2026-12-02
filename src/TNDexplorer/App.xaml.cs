@@ -45,9 +45,6 @@ namespace TNDexplorer
                 return;
             }
 
-            // Register with Windows "Add/Remove Programs" for asset management tools (AssetView)
-            AppRegistration.EnsureRegistered();
-
             // Prevent shutdown when wizard dialog closes before MainWindow is assigned
             ShutdownMode = ShutdownMode.OnExplicitShutdown;
 
@@ -56,10 +53,7 @@ namespace TNDexplorer
             if (settings.LoadFailed)
             {
                 // 既定値のまま進むと、登録があるのに初期設定の画面が出る
-                MessageBox.Show(
-                    "設定を読み込めませんでした。少し待ってから起動し直してください。\n" +
-                    "詳細はログ (%LOCALAPPDATA%\\TNDexplorer\\logs) を確認してください。",
-                    "エラー", MessageBoxButton.OK, MessageBoxImage.Warning);
+                ShowStartupSettingsLoadFailed();
                 Shutdown();
                 return;
             }
@@ -76,6 +70,12 @@ namespace TNDexplorer
                 if (wizard.ShowDialog() == true)
                 {
                     settings = settingsService.Load();
+                    if (settings.LoadFailed)
+                    {
+                        ShowStartupSettingsLoadFailed();
+                        Shutdown();
+                        return;
+                    }
                 }
                 else
                 {
@@ -83,6 +83,10 @@ namespace TNDexplorer
                     return;
                 }
             }
+
+            // Register with Windows "Add/Remove Programs" for asset management tools.
+            // 初期設定を確定する前に閉じた端末は登録しない
+            AppRegistration.EnsureRegistered();
 
             // Create and show main window
             _indexManager = new IndexManager(settingsService);
@@ -158,6 +162,14 @@ namespace TNDexplorer
 
             // Start indexing in the background
             _ = mainVm.StartIndexingAsync();
+        }
+
+        private static void ShowStartupSettingsLoadFailed()
+        {
+            MessageBox.Show(
+                "設定を読み込めませんでした。少し待ってから起動し直してください。\n" +
+                "詳細はログ (%LOCALAPPDATA%\\TNDexplorer\\logs) を確認してください。",
+                "エラー", MessageBoxButton.OK, MessageBoxImage.Warning);
         }
 
         private void RegisterGlobalExceptionHandlers()

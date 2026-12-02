@@ -389,18 +389,9 @@ namespace TNDexplorer.Core
                         if (folderFilter != null)
                         {
                             string entryPath = ResolvePath(entry);
-                            bool folderMatch;
-                            if (includeSubfolders)
-                            {
-                                folderMatch = entryPath.StartsWith(folderFilter, StringComparison.OrdinalIgnoreCase)
-                                    || (folderFilterAlt != null && entryPath.StartsWith(folderFilterAlt, StringComparison.OrdinalIgnoreCase));
-                            }
-                            else
-                            {
-                                folderMatch = entryPath.Equals(folderFilter, StringComparison.OrdinalIgnoreCase)
-                                    || (folderFilterAlt != null && entryPath.Equals(folderFilterAlt, StringComparison.OrdinalIgnoreCase));
-                            }
-                            if (!folderMatch) continue;
+                            if (!IsInFolder(entryPath, folderFilter, includeSubfolders)
+                                && !IsInFolder(entryPath, folderFilterAlt, includeSubfolders))
+                                continue;
                         }
 
                         results.Add(entry);
@@ -449,6 +440,18 @@ namespace TNDexplorer.Core
             }
 
             return term.IsNegated ? !result : result;
+        }
+
+        /// <summary>
+        /// フォルダの中かどうか。区切りまで見る (「契約」の指定で「契約旧」の中を含めない)。folder の末尾の \ は有無を問わない。
+        /// </summary>
+        internal static bool IsInFolder(string dirPath, string folder, bool includeSubfolders)
+        {
+            if (dirPath == null || folder == null) return false;
+            folder = folder.TrimEnd('\\', '/');
+            if (folder.Length == 0 || !dirPath.StartsWith(folder, StringComparison.OrdinalIgnoreCase)) return false;
+            if (dirPath.Length == folder.Length) return true;
+            return includeSubfolders && dirPath[folder.Length] == '\\';
         }
 
         public string ResolvePath(FileEntry entry)

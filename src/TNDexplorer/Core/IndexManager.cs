@@ -73,6 +73,8 @@ namespace TNDexplorer.Core
         private AppSettings _currentSettings;
         private Timer _rescanTimer;
         private DateTime? _nextDailyRescanTime;
+        // 「すべて更新」の実行中の印 (0/1)。Interlocked で扱う
+        private int _rescanAllRunning;
 
         // Content search (grep-style): TextExtractor for on-demand file reading
         private TextExtractor _textExtractor;
@@ -207,14 +209,24 @@ namespace TNDexplorer.Core
                 foreach (var folder in settings.CustomFolders.Where(f => f.Enabled))
                 {
                     if (string.IsNullOrWhiteSpace(folder.FolderPath)) continue;
+
+                    // ドライブレター→UNCパス変換（管理者セッションではVBS非永続マッピングが見えないため）
+                    string actualPath = ResolveCustomFolderPath(folder.FolderPath);
+                    string scanRoot = WithTrailingSlash(actualPath);
+                    var same = _netTargets.Values.FirstOrDefault(t => string.Equals(t.ScanRoot, scanRoot, StringComparison.OrdinalIgnoreCase));
+                    if (same != null)
+                    {
+                        _customFolderIndexMap[folder.FolderPath] = same.DriveIndex;
+                        AppLog.Info("IndexManager", $"{folder.FolderPath}: {same.Label} と同じ場所のため、同じ対象として扱います");
+                        continue;
+                    }
+
                     if (!TryAllocateDriveIndex(out byte driveIndex))
                     {
                         AppLog.Warn("IndexManager", $"{folder.FolderPath}: 対象の上限 (256 件) を超えたため登録しません");
                         continue;
                     }
 
-                    // ドライブレター→UNCパス変換（管理者セッションではVBS非永続マッピングが見えないため）
-                    string actualPath = ResolveCustomFolderPath(folder.FolderPath);
                     _index.SetDriveLetter(driveIndex, actualPath);
                     _customFolderIndexMap[folder.FolderPath] = driveIndex;
                     _watchRootByDrive[driveIndex] = actualPath;
@@ -222,7 +234,7 @@ namespace TNDexplorer.Core
                     {
                         DriveIndex = driveIndex,
                         Label = folder.FolderPath,
-                        ScanRoot = WithTrailingSlash(actualPath),
+                        ScanRoot = scanRoot,
                         CacheKey = GetCustomFolderCacheKey(actualPath),
                     };
                 }
@@ -311,9 +323,8 @@ namespace TNDexplorer.Core
 
         private void StartRescanScheduler(AppSettings settings)
         {
-            bool hasTargets = settings.NetworkDrives.Any(d => d.Enabled)
-                || (settings.CustomFolders != null && settings.CustomFolders.Any(f => f.Enabled));
-            if (!hasTargets) return;
+            // 設定の行ではなく登録できた対象で決める (全部が上限で登録されなかったときに空回りしない)
+            if (_netTargets.IsEmpty) return;
 
             switch (settings.RescanMode)
             {
@@ -386,11 +397,12 @@ namespace TNDexplorer.Core
         private void OnDailyTimerTick(object state)
         {
             if (_cts == null || _cts.IsCancellationRequested) return;
-            if (!_nextDailyRescanTime.HasValue) return;
+            if (!_nextDailyRescanTime.HasValue || _currentSettings == null) return;
 
             if (DateTime.Now >= _nextDailyRescanTime.Value)
             {
-                _nextDailyRescanTime = _nextDailyRescanTime.Value.AddDays(1);
+                // 1 日ずつ進めると、スリープ明けに過ぎた日数ぶん続けて走る
+                _nextDailyRescanTime = CalculateNextDailyRescan(_currentSettings.DailyRescanHour, _currentSettings.DailyRescanMinute);
                 Task.Run(() => ExecuteRescanAll());
             }
         }
@@ -520,7 +532,7 @@ namespace TNDexplorer.Core
                 if (!stale) return true; // rescan is managed by the scheduler
 
                 RaiseProgress($"{label} キャッシュが古いため再スキャンします...", _index.TotalCount, IndexingState.Indexing);
-                return RescanTarget(scanRoot, label, cacheKey, driveIndex, excludePatterns, ct);
+                return RescanTarget(scanRoot, label, cacheKey, driveIndex, excludePatterns, ct) == RescanResult.Updated;
             }
 
             // No cache: full scan
@@ -528,7 +540,7 @@ namespace TNDexplorer.Core
         }
 
         /// <summary>
-        /// 初回走査。接続の失敗なら読めた分だけ索引に入れ、保存データは書かない（終了時の保存でも書かない）。
+        /// 初回走査。接続の失敗・キャンセルなら読めた分だけ索引に入れ、保存データは書かない（終了時の保存でも書かない）。
         /// </summary>
         private bool IndexTarget(string scanRoot, string label, string cacheKey,
             byte driveIndex, IReadOnlyList<string> excludePatterns, CancellationToken ct)
@@ -539,27 +551,25 @@ namespace TNDexplorer.Core
 
             try
             {
-                var progress = new Progress<NetworkScanProgress>(p =>
-                {
-                    RaiseProgress(
-                        $"{label} スキャン中... {p.EntriesFound:N0} 件",
-                        _index.TotalCount,
-                        IndexingState.Indexing);
-                });
+                var progress = new ImmediateProgress(p =>
+                    RaiseProgress($"{label} スキャン中... {p.EntriesFound:N0} 件", _index.TotalCount, IndexingState.Indexing));
 
                 var entries = scanner.ScanDrive(scanRoot, driveIndex, excludePatterns, ct, progress);
                 _index.AddEntries(driveIndex, entries);
 
-                if (scanner.Failed)
+                if (scanner.Failed || ct.IsCancellationRequested)
                 {
                     lock (_unsavedPartial) { _unsavedPartial.Add(driveIndex); }
-                    AppLog.Warn("NetworkScan", $"{label}: 初回走査が接続の失敗で中断したため、保存データを書きません ({entries.Count} 件)");
-                    RaiseProgress(
-                        entries.Count == 0
-                            ? $"{label} に接続できませんでした。接続を確認してください"
-                            : $"{label} は一部だけ読み取りました ({entries.Count:N0} 件)。接続を確認してください",
-                        _index.TotalCount,
-                        IndexingState.Indexing);
+                    AppLog.Warn("NetworkScan", $"{label}: 初回走査が{(scanner.Failed ? "接続の失敗" : "キャンセル")}で中断したため、保存データを書きません ({entries.Count} 件)");
+                    if (scanner.Failed)
+                    {
+                        RaiseProgress(
+                            entries.Count == 0
+                                ? $"{label} に接続できませんでした。接続を確認してください"
+                                : $"{label} は一部だけ読み取りました ({entries.Count:N0} 件)。接続を確認してください",
+                            _index.TotalCount,
+                            IndexingState.Indexing);
+                    }
                     return false;
                 }
 
@@ -584,9 +594,9 @@ namespace TNDexplorer.Core
         }
 
         /// <summary>
-        /// リスキャン。成功したときだけ索引を置き換えて保存する。キャンセル・接続の失敗・実行中の重複では何も変えずに false。
+        /// リスキャン。成功したときだけ索引を置き換えて保存する。キャンセル・接続の失敗では何も変えずに Failed、実行中の重複では Busy。
         /// </summary>
-        private bool RescanTarget(string scanRoot, string label, string cacheKey,
+        private RescanResult RescanTarget(string scanRoot, string label, string cacheKey,
             byte driveIndex, IReadOnlyList<string> excludePatterns, CancellationToken ct)
         {
             lock (_rescanGuardLock)
@@ -594,7 +604,7 @@ namespace TNDexplorer.Core
                 if (!_rescanInProgress.Add(driveIndex))
                 {
                     RaiseProgress($"{label} は更新中です", _index.TotalCount, IndexingState.Ready);
-                    return false;
+                    return RescanResult.Busy;
                 }
             }
 
@@ -602,9 +612,11 @@ namespace TNDexplorer.Core
             try
             {
                 var scanner = new NetworkDriveScanner();
-                var entries = scanner.ScanDrive(scanRoot, driveIndex, excludePatterns, ct);
+                var progress = new ImmediateProgress(p =>
+                    RaiseProgress($"{label} 更新中... {p.EntriesFound:N0} 件", _index.TotalCount, IndexingState.Indexing));
+                var entries = scanner.ScanDrive(scanRoot, driveIndex, excludePatterns, ct, progress);
 
-                if (ct.IsCancellationRequested) return false;
+                if (ct.IsCancellationRequested) return RescanResult.Failed;
 
                 if (scanner.Failed)
                 {
@@ -613,7 +625,7 @@ namespace TNDexplorer.Core
                         $"{label} を更新できませんでした。前回の索引を使います",
                         _index.TotalCount,
                         IndexingState.Ready);
-                    return false;
+                    return RescanResult.Failed;
                 }
 
                 // Replace index entries for this drive
@@ -632,19 +644,29 @@ namespace TNDexplorer.Core
                     $"{label} リスキャン完了 ({entries.Count:N0} 件){FormatSaveFailedSuffix(saved)}",
                     _index.TotalCount,
                     IndexingState.Ready);
-                return true;
+                return RescanResult.Updated;
             }
             catch (Exception ex)
             {
                 AppLog.Error("NetworkScan", $"{label}: リスキャンに失敗しました", ex);
                 // 出さないと、左下が「更新中...」のまま残る
                 RaiseProgress($"{label} を更新できませんでした", _index.TotalCount, IndexingState.Ready);
-                return false;
+                return RescanResult.Failed;
             }
             finally
             {
                 lock (_rescanGuardLock) { _rescanInProgress.Remove(driveIndex); }
             }
+        }
+
+        private enum RescanResult { Updated, Failed, Busy }
+
+        // Progress<T> は通知を別のスレッドへ後回しにし、走査の最後の件数が完了の表示より後に届いて残る
+        private sealed class ImmediateProgress : IProgress<NetworkScanProgress>
+        {
+            private readonly Action<NetworkScanProgress> _report;
+            public ImmediateProgress(Action<NetworkScanProgress> report) { _report = report; }
+            public void Report(NetworkScanProgress value) { _report(value); }
         }
 
         private static string WithTrailingSlash(string path)
@@ -736,59 +758,73 @@ namespace TNDexplorer.Core
             if (_cts == null || _cts.IsCancellationRequested) return;
             if (_currentSettings == null) return;
 
-            RaiseProgress("リスキャン実行中...", _index.TotalCount, IndexingState.Indexing);
-
-            var tasks = new List<Task<bool>>();
-
-            foreach (var target in _netTargets.Values)
+            if (Interlocked.CompareExchange(ref _rescanAllRunning, 1, 0) != 0)
             {
-                tasks.Add(Task.Run(() =>
+                RaiseProgress("リスキャンは実行中です", _index.TotalCount, IndexingState.Indexing);
+                return;
+            }
+
+            try
+            {
+                RaiseProgress("リスキャン実行中...", _index.TotalCount, IndexingState.Indexing);
+
+                var tasks = new List<Task<RescanResult>>();
+
+                foreach (var target in _netTargets.Values)
                 {
-                    bool ok = false;
-                    NetworkDriveDetector.RunImpersonated(() =>
-                        ok = RescanTarget(
-                            target.ScanRoot, target.Label, target.CacheKey, target.DriveIndex,
-                            _currentSettings.ExcludePatterns, _cts.Token));
-                    return ok;
-                }));
-            }
+                    tasks.Add(Task.Run(() =>
+                    {
+                        RescanResult result = RescanResult.Failed;
+                        NetworkDriveDetector.RunImpersonated(() =>
+                            result = RescanTarget(
+                                target.ScanRoot, target.Label, target.CacheKey, target.DriveIndex,
+                                _currentSettings.ExcludePatterns, _cts.Token));
+                        return result;
+                    }));
+                }
 
-            if (tasks.Count == 0)
-            {
-                RaiseProgress("リスキャンの対象がありません", _index.TotalCount, IndexingState.Ready);
-                return;
-            }
+                if (tasks.Count == 0)
+                {
+                    RaiseProgress("リスキャンの対象がありません", _index.TotalCount, IndexingState.Ready);
+                    return;
+                }
 
-            try
-            {
-                Task.WaitAll(tasks.ToArray());
-            }
-            catch (AggregateException)
-            {
-                // Individual rescan errors are already handled in RescanTarget
-            }
+                try
+                {
+                    Task.WaitAll(tasks.ToArray());
+                }
+                catch (AggregateException)
+                {
+                    // Individual rescan errors are already handled in RescanTarget
+                }
 
-            int failed = tasks.Count(t => t.Status != TaskStatus.RanToCompletion || !t.Result);
-            if (failed == tasks.Count)
-            {
-                RaiseProgress("リスキャンできませんでした。接続を確認してください", _index.TotalCount, IndexingState.Ready);
-                return;
-            }
+                // ほかの経路で更新中の対象 (Busy) は失敗ではない
+                int failed = tasks.Count(t => t.Status != TaskStatus.RanToCompletion || t.Result == RescanResult.Failed);
+                if (failed == tasks.Count)
+                {
+                    RaiseProgress("リスキャンできませんでした。接続を確認してください", _index.TotalCount, IndexingState.Ready);
+                    return;
+                }
 
-            // 一部が失敗しても記録する（記録しないと、起動のたびに正常な共有まで全部走査し直す）
-            // Update timestamp and persist (read-modify-write to avoid overwriting dialog changes)
-            _currentSettings.LastRescanTimestamp = DateTime.Now.ToString("o");
-            try
-            {
-                var fresh = _settingsService.Load();
-                fresh.LastRescanTimestamp = _currentSettings.LastRescanTimestamp;
-                _settingsService.Save(fresh);
-            }
-            catch (Exception ex) { Debug.WriteLine($"Settings save failed: {ex.Message}"); }
+                // 一部が失敗しても記録する（記録しないと、起動のたびに正常な共有まで全部走査し直す）
+                // Update timestamp and persist (read-modify-write to avoid overwriting dialog changes)
+                _currentSettings.LastRescanTimestamp = DateTime.Now.ToString("o");
+                try
+                {
+                    var fresh = _settingsService.Load();
+                    fresh.LastRescanTimestamp = _currentSettings.LastRescanTimestamp;
+                    _settingsService.Save(fresh);
+                }
+                catch (Exception ex) { Debug.WriteLine($"Settings save failed: {ex.Message}"); }
 
-            RaiseProgress(
-                failed > 0 ? $"リスキャン完了（{failed} 件は更新できませんでした）" : "リスキャン完了",
-                _index.TotalCount, IndexingState.Ready);
+                RaiseProgress(
+                    failed > 0 ? $"リスキャン完了（{failed} 件は更新できませんでした）" : "リスキャン完了",
+                    _index.TotalCount, IndexingState.Ready);
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _rescanAllRunning, 0);
+            }
         }
 
         /// <summary>
@@ -824,7 +860,7 @@ namespace TNDexplorer.Core
                 {
                     NetworkDriveDetector.RunImpersonated(() =>
                         ok = RescanTarget(target.ScanRoot, target.Label, target.CacheKey, target.DriveIndex,
-                            _currentSettings.ExcludePatterns, _cts.Token));
+                            _currentSettings.ExcludePatterns, _cts.Token) == RescanResult.Updated);
                 }
                 catch (Exception ex)
                 {
@@ -853,12 +889,7 @@ namespace TNDexplorer.Core
         {
             try
             {
-                _textExtractor = new TextExtractor
-                {
-                    MaxFileSizeBytes = settings.FullTextMaxFileSizeMB > 0
-                        ? settings.FullTextMaxFileSizeMB * 1024 * 1024
-                        : 0,
-                };
+                _textExtractor = new TextExtractor { MaxFileSizeBytes = MaxFileSizeBytesFor(settings) };
 
                 if (!IFilterNativeMethods.IsIFilterAvailable())
                 {
@@ -870,6 +901,20 @@ namespace TNDexplorer.Core
                 System.Diagnostics.Debug.WriteLine($"Failed to initialize TextExtractor: {ex.Message}");
                 _textExtractor = null;
             }
+        }
+
+        /// <summary>
+        /// 設定の保存のあと、内容検索のサイズ上限を起動し直さずに入れ直す。
+        /// </summary>
+        public void ApplyTextExtractorSettings(AppSettings settings)
+        {
+            var extractor = _textExtractor;
+            if (extractor != null) extractor.MaxFileSizeBytes = MaxFileSizeBytesFor(settings);
+        }
+
+        private static long MaxFileSizeBytesFor(AppSettings settings)
+        {
+            return settings.FullTextMaxFileSizeMB > 0 ? settings.FullTextMaxFileSizeMB * 1024 * 1024 : 0;
         }
 
         private static string FormatScanErrorSuffix(string target, int errorCount)

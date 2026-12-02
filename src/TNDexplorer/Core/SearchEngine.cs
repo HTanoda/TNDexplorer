@@ -426,21 +426,10 @@ namespace TNDexplorer.Core
                 string dirPath = _index.ResolvePath(entry);
                 if (string.IsNullOrEmpty(dirPath)) continue;
 
-                if (!string.IsNullOrEmpty(folderFilter))
-                {
-                    bool folderMatch;
-                    if (includeSubfolders)
-                    {
-                        folderMatch = dirPath.StartsWith(folderFilter, StringComparison.OrdinalIgnoreCase)
-                            || (folderFilterAlt != null && dirPath.StartsWith(folderFilterAlt, StringComparison.OrdinalIgnoreCase));
-                    }
-                    else
-                    {
-                        folderMatch = dirPath.Equals(folderFilter, StringComparison.OrdinalIgnoreCase)
-                            || (folderFilterAlt != null && dirPath.Equals(folderFilterAlt, StringComparison.OrdinalIgnoreCase));
-                    }
-                    if (!folderMatch) continue;
-                }
+                if (!string.IsNullOrEmpty(folderFilter)
+                    && !FileIndex.IsInFolder(dirPath, folderFilter, includeSubfolders)
+                    && !FileIndex.IsInFolder(dirPath, folderFilterAlt, includeSubfolders))
+                    continue;
 
                 // Date check
                 if (opts.DateFrom.HasValue && entry.ModifiedDate < opts.DateFrom.Value) continue;

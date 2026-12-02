@@ -1282,6 +1282,7 @@ namespace TNDexplorer.ViewModels
             // Update content search settings
             _settings.FullTextTargetExtensions = settings.FullTextTargetExtensions;
             _settings.FullTextMaxFileSizeMB = settings.FullTextMaxFileSizeMB;
+            _indexManager.ApplyTextExtractorSettings(settings);
             _settings.ContentSearchIncludeFilename = settings.ContentSearchIncludeFilename;
         }
 

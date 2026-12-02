@@ -351,7 +351,7 @@ namespace TNDexplorer.ViewModels
         /// <summary>
         /// Builds a normalized string of settings that only take effect on startup:
         /// local drive selection, custom folders (path+enabled, order-independent),
-        /// hidden/system file scan scope, rescan schedule, and network change monitoring.
+        /// exclude folders, rescan schedule, and network change monitoring.
         /// </summary>
         private string BuildRestartSnapshot()
         {
@@ -368,7 +368,7 @@ namespace TNDexplorer.ViewModels
             return string.Join("|",
                 drives,
                 folders,
-                "hidden=" + IncludeHiddenSystemFiles,
+                "exclude=" + string.Join("\n", ParseExcludePatterns()),
                 "advanced=" + IsAdvancedEnabled,
                 "mode=" + RescanModeIndex,
                 "hour=" + DailyRescanHour,
@@ -410,6 +410,9 @@ namespace TNDexplorer.ViewModels
                     folderPath = (uncBase.TrimEnd('\\') + remainder).TrimEnd('\\');
                 }
             }
+
+            // 末尾の \ だけが違う行を別の対象にしない (ドライブの根 C:\ は落とさない)
+            if (folderPath.Length > 3) folderPath = folderPath.TrimEnd('\\');
 
             // Avoid duplicates
             foreach (var existing in CustomFolders)
@@ -632,11 +635,7 @@ namespace TNDexplorer.ViewModels
                 _settings.ExcludeSystemFiles = true;
             }
 
-            _settings.ExcludePatterns = (ExcludePatternsText ?? "")
-                .Split(new[] { '\n', '\r' }, System.StringSplitOptions.RemoveEmptyEntries)
-                .Select(s => s.Trim())
-                .Where(s => !string.IsNullOrEmpty(s))
-                .ToList();
+            _settings.ExcludePatterns = ParseExcludePatterns();
 
             // Save favorites from the settings tab
             _settings.FavoriteFilters = SettingsFavorites.Select(f => new FavoriteFilter
@@ -678,13 +677,29 @@ namespace TNDexplorer.ViewModels
                 .ToList();
 
             _settings.IsFirstRun = false;
-            // 検索履歴はメイン画面と履歴削除が随時保存するため、古いリストで上書きしないよう最新を引き継ぐ
-            _settings.SearchHistory = _settingsService.Load().SearchHistory;
+            // 画面が編集しない項目は、開いている間にほかの場所が書くので最新を引き継ぐ。読めなかったときは開いたときの値のまま
+            var latest = _settingsService.Load();
+            if (!latest.LoadFailed)
+            {
+                _settings.SearchHistory = latest.SearchHistory;
+                _settings.LastRescanTimestamp = latest.LastRescanTimestamp;
+                _settings.Theme = latest.Theme;
+                _settings.ColumnOrder = latest.ColumnOrder;
+            }
             _settingsService.Save(_settings);
 
             var newSnapshot = BuildRestartSnapshot();
             RequiresRestart = !string.Equals(newSnapshot, _restartSnapshot, StringComparison.Ordinal);
             _restartSnapshot = newSnapshot;
+        }
+
+        private System.Collections.Generic.List<string> ParseExcludePatterns()
+        {
+            return (ExcludePatternsText ?? "")
+                .Split(new[] { '\n', '\r' }, System.StringSplitOptions.RemoveEmptyEntries)
+                .Select(s => s.Trim())
+                .Where(s => !string.IsNullOrEmpty(s))
+                .ToList();
         }
 
         private void ClearSearchHistory()

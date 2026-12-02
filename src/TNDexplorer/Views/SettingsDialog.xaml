@@ -191,10 +191,10 @@
 
                         <!-- Advanced: Hidden/System file scan (grayed out when advanced is OFF) -->
                         <CheckBox IsChecked="{Binding IncludeHiddenSystemFiles}"
-                                  Content="隠しファイルやシステムファイルもスキャン対象に含める"
+                                  Content="隠しファイルやシステムファイルも検索結果に表示する (パソコン本体のドライブ)"
                                   IsEnabled="{Binding IsAdvancedEnabled}"
                                   Margin="5,0,0,10"
-                                  ToolTip="ONにすると、隠し属性やシステム属性のファイル・フォルダもインデックスに含めます。スキャン時間が大幅に長くなる可能性があります。"/>
+                                  ToolTip="パソコン本体のドライブの、隠し属性・システム属性のファイルとフォルダを検索結果に表示します。共有フォルダと追加したフォルダでは、この設定にかかわらず表示されます。"/>
 
                         <!-- Advanced: Network change monitor (grayed out when advanced is OFF) -->
                         <CheckBox Content="ネットワークの変更をリアルタイム監視する（実験的）"
@@ -391,7 +391,7 @@
                             <TextBox Text="{Binding FullTextMaxFileSizeMB}" Width="80"
                                      FontSize="12" Padding="4,3"/>
                             <TextBlock Text="MB" VerticalAlignment="Center" Margin="6,0,0,0"/>
-                            <TextBlock Text="(0 = 無制限、この値を超えるファイルはスキップされます)"
+                            <TextBlock Text="(1〜2048。この値を超えるファイルはスキップされます)"
                                        FontSize="11" Foreground="{DynamicResource App.TextSecondary}" VerticalAlignment="Center" Margin="10,0,0,0"/>
                         </StackPanel>
 

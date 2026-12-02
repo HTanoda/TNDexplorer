@@ -22,6 +22,23 @@ namespace TNDexplorer.Core
         /// </summary>
         public int ErrorCount { get; private set; }
 
+        /// <summary>
+        /// 直近の ScanDrive が「接続の失敗」で打ち切られたか。true のとき一覧は不完全で、索引の置き換えに使ってはならない。
+        /// </summary>
+        public bool Failed { get; private set; }
+
+        /// <summary>
+        /// 確認用の差し込み口。列挙の直前（引数はフォルダのパス）とルートの再確認の直前（"recheck:" + ルート）に呼ぶ。製品では常に null。
+        /// </summary>
+        internal static Func<string, Exception> FaultHook = null; // 確認用プログラムがリフレクションで代入する
+
+        // 接続の失敗とみなす Win32 エラーコード（それ以外はその場所だけの失敗として続ける）
+        private static readonly HashSet<int> ConnectionErrorCodes = new HashSet<int>
+        {
+            21, 51, 53, 54, 55, 57, 58, 59, 64, 67, 71, 121, 1167, 1203, 1222, 1225,
+            1229, 1231, 1232, 1236, 1311, 1326, 2250,
+        };
+
         public List<FileEntry> ScanDrive(
             string rootPath,
             byte driveIndex,
@@ -32,8 +49,12 @@ namespace TNDexplorer.Core
             var entries = new List<FileEntry>();
             ulong frnCounter = 0; // Generate pseudo-FRNs for network entries
             ErrorCount = 0;
+            Failed = false;
 
             ScanDirectory(rootPath, driveIndex, excludePatterns, entries, ref frnCounter, 0, ct, progress);
+
+            if (!Failed && !ct.IsCancellationRequested)
+                RecheckRoot(rootPath);
 
             progress?.Report(new NetworkScanProgress
             {
@@ -54,10 +75,13 @@ namespace TNDexplorer.Core
             CancellationToken ct,
             IProgress<NetworkScanProgress> progress)
         {
-            if (ct.IsCancellationRequested) return;
+            if (ct.IsCancellationRequested || Failed) return;
 
             try
             {
+                var fault = FaultHook?.Invoke(path);
+                if (fault != null) throw fault;
+
                 foreach (var dir in Directory.EnumerateDirectories(path))
                 {
                     if (ct.IsCancellationRequested) return;
@@ -96,6 +120,7 @@ namespace TNDexplorer.Core
                     }
 
                     ScanDirectory(dir, driveIndex, excludePatterns, entries, ref frnCounter, dirFrn, ct, progress);
+                    if (Failed) return;
                 }
 
                 foreach (var file in Directory.EnumerateFiles(path))
@@ -135,16 +160,47 @@ namespace TNDexplorer.Core
                     }
                 }
             }
-            catch (UnauthorizedAccessException ex) { RecordScanError(path, ex); }
-            catch (DirectoryNotFoundException ex) { RecordScanError(path, ex); }
-            catch (IOException ex) { RecordScanError(path, ex); }
+            // ルート（parentFrn == 0）の失敗は種類を問わず接続の失敗
+            catch (UnauthorizedAccessException ex) { RecordScanError(path, ex, parentFrn == 0); }
+            catch (DirectoryNotFoundException ex) { RecordScanError(path, ex, parentFrn == 0); }
+            catch (IOException ex) { RecordScanError(path, ex, parentFrn == 0); }
         }
 
-        private void RecordScanError(string path, Exception ex)
+        private void RecordScanError(string path, Exception ex, bool isRoot)
         {
+            int code = GetWin32Code(ex);
+            if (isRoot || ConnectionErrorCodes.Contains(code))
+            {
+                Failed = true;
+                AppLog.Warn("NetworkScan", $"{path}: {ex.GetType().Name} (Win32={code}) 接続の失敗として走査を中止しました");
+                return;
+            }
+
             ErrorCount++;
             if (ErrorCount <= MaxErrorLogEntries)
-                AppLog.Warn("NetworkScan", $"{path}: {ex.GetType().Name}");
+                AppLog.Warn("NetworkScan", $"{path}: {ex.GetType().Name} (Win32={code})");
+        }
+
+        private void RecheckRoot(string rootPath)
+        {
+            try
+            {
+                var fault = FaultHook?.Invoke("recheck:" + rootPath);
+                if (fault != null) throw fault;
+
+                File.GetAttributes(rootPath);
+            }
+            catch (Exception ex)
+            {
+                Failed = true;
+                AppLog.Warn("NetworkScan", $"{rootPath}: ルートの再確認に失敗しました {ex.GetType().Name} (Win32={GetWin32Code(ex)})");
+            }
+        }
+
+        private static int GetWin32Code(Exception ex)
+        {
+            uint hr = unchecked((uint)ex.HResult);
+            return (hr & 0xFFFF0000) == 0x80070000 ? (int)(hr & 0xFFFF) : 0;
         }
 
         private static bool ShouldExclude(string name, IReadOnlyList<string> patterns)

@@ -168,6 +168,11 @@ namespace TNDexplorer.Models
         /// </summary>
         [DataMember]
         public string Theme { get; set; } = "Light";
+
+        /// <summary>
+        /// 設定ファイルを一時的に読めず既定値を返したときの印（保存しない）。SettingsService.Save はこれが立った物を書かない。
+        /// </summary>
+        public bool LoadFailed { get; set; }
     }
 
     [DataContract]

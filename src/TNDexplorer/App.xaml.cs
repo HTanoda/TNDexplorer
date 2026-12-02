@@ -53,6 +53,16 @@ namespace TNDexplorer
 
             var settingsService = new SettingsService();
             var settings = settingsService.Load();
+            if (settings.LoadFailed)
+            {
+                // 既定値のまま進むと、登録があるのに初期設定の画面が出る
+                MessageBox.Show(
+                    "設定を読み込めませんでした。少し待ってから起動し直してください。\n" +
+                    "詳細はログ (%LOCALAPPDATA%\\TNDexplorer\\logs) を確認してください。",
+                    "エラー", MessageBoxButton.OK, MessageBoxImage.Warning);
+                Shutdown();
+                return;
+            }
 
             // Apply saved theme before any window is created (idempotent).
             ThemeManager.Apply(settings.Theme);
@@ -83,6 +93,14 @@ namespace TNDexplorer
             mainVm.RequestOpenSettings += () =>
             {
                 var settingsVm = new SettingsViewModel(settingsService);
+                if (settingsVm.LoadFailed)
+                {
+                    MessageBox.Show(
+                        "設定を読み込めませんでした。少し待ってから設定画面を開き直してください。\n" +
+                        "詳細はログ (%LOCALAPPDATA%\\TNDexplorer\\logs) を確認してください。",
+                        "エラー", MessageBoxButton.OK, MessageBoxImage.Warning);
+                    return;
+                }
                 settingsVm.ManualRescanAction = () => _indexManager.RequestManualRescan();
                 settingsVm.RescanCustomFolderAction = fp => _indexManager.RequestRescanCustomFolder(fp);
                 settingsVm.ClearSearchHistoryAction = () => mainVm.ClearSearchHistoryFromSettings();

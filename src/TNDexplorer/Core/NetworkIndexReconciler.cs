@@ -26,7 +26,7 @@ namespace TNDexplorer.Core
         private readonly FileIndex _index;
         private readonly byte _driveIndex;
         private readonly string _watchRoot;          // 末尾に "\" を付けて正規化済み
-        private readonly Func<string, List<FsChild>> _listChildren;  // null=フォルダ消失
+        private readonly Func<string, List<FsChild>> _listChildren;  // null=列挙できない（消失・切断・権限）
         private readonly Func<ulong> _allocateFrn;
 
         // スナップショットから構築するマップ（バッチ中、自前で同期更新する）
@@ -81,13 +81,8 @@ namespace TNDexplorer.Core
                 ulong? frn = EnsureDirFrn(dir);
 
                 var children = ListCached(dir);
-                if (children == null)
-                {
-                    // フォルダがFS上に存在しない → インデックスにあればサブツリー削除
-                    if (frn.HasValue && frn.Value != 0)
-                        RemoveSubtree(frn.Value);
-                    continue;
-                }
+                // null は「接続できない」「権限が無い」も含むので消さない。実際の削除は親の列挙（ReconcileChildren）で反映される
+                if (children == null) continue;
 
                 if (!frn.HasValue) continue; // 解決不能（親が消えている等）
                 ReconcileChildren(dir, frn.Value, children, queue);

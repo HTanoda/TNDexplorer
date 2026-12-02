@@ -2,6 +2,7 @@ using System;
 using System.IO;
 using System.Runtime.Serialization.Json;
 using System.Text;
+using System.Threading;
 using TNDexplorer.Models;
 
 namespace TNDexplorer.Services
@@ -17,14 +18,37 @@ namespace TNDexplorer.Services
             _settingsPath = Path.Combine(appFolder, "settings.json");
         }
 
+        private const int LoadAttempts = 5;
+        private const int LoadRetryDelayMs = 200;
+
+        /// <summary>
+        /// 一時的に読めないときは、ファイルに触らず LoadFailed の印を付けた既定値を返す（Save はそれを書かない）。
+        /// </summary>
         public AppSettings Load()
         {
-            if (!File.Exists(_settingsPath))
-                return new AppSettings();
+            byte[] json;
+            for (int attempt = 1; ; attempt++)
+            {
+                try
+                {
+                    json = File.ReadAllBytes(_settingsPath);
+                    break;
+                }
+                catch (FileNotFoundException) { return new AppSettings(); }
+                catch (DirectoryNotFoundException) { return new AppSettings(); }
+                catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+                {
+                    if (attempt >= LoadAttempts)
+                    {
+                        AppLog.Error("SettingsService", "設定ファイルを読み込めませんでした", ex);
+                        return new AppSettings { LoadFailed = true };
+                    }
+                    Thread.Sleep(LoadRetryDelayMs);
+                }
+            }
 
             try
             {
-                byte[] json = File.ReadAllBytes(_settingsPath);
                 using (var stream = new MemoryStream(json))
                 {
                     var serializer = new DataContractJsonSerializer(typeof(AppSettings));
@@ -56,6 +80,12 @@ namespace TNDexplorer.Services
 
         public void Save(AppSettings settings)
         {
+            if (settings.LoadFailed)
+            {
+                AppLog.Warn("SettingsService", "設定を読み込めなかったため、保存しませんでした");
+                return;
+            }
+
             try
             {
                 string dir = Path.GetDirectoryName(_settingsPath);
@@ -75,6 +105,7 @@ namespace TNDexplorer.Services
                     payload = stream.ToArray();
                 }
 
+                // 正規のファイルと同じフォルダに置く（File.Replace の条件）
                 string tempPath = _settingsPath + "." + Guid.NewGuid().ToString("N").Substring(0, 8) + ".tmp";
                 try
                 {
@@ -84,9 +115,9 @@ namespace TNDexplorer.Services
                         fs.Flush(true);
                     }
 
-                    if (File.Exists(_settingsPath))
-                        File.Delete(_settingsPath);
-                    File.Move(tempPath, _settingsPath);
+                    // 置き換えが済むまで正規の名前に旧版が残る。旧版が無い（FileNotFound）ときだけ移動する
+                    try { File.Replace(tempPath, _settingsPath, null, true); }
+                    catch (FileNotFoundException) { File.Move(tempPath, _settingsPath); }
                 }
                 finally
                 {

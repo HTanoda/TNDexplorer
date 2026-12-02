@@ -177,76 +177,60 @@ namespace TNDexplorer.Services
             }
         }
 
+        /// <summary>
+        /// 失敗は例外で呼び出し側へ返す（呼び出し側が再試行と表示を行う）。
+        /// </summary>
         private void SaveInternal(string cacheKey, List<FileEntry> entries)
         {
-            string tempPath = null;
+            if (!Directory.Exists(_cacheDir))
+                Directory.CreateDirectory(_cacheDir);
+
+            string path = GetCachePath(cacheKey);
+            // Use GUID-based temp file name to avoid collision even if lock is bypassed.
+            // 正規のファイルと同じフォルダに置く（File.Replace の条件）
+            string tempPath = path + "." + Guid.NewGuid().ToString("N").Substring(0, 8) + ".tmp";
+
             try
             {
-                if (!Directory.Exists(_cacheDir))
-                    Directory.CreateDirectory(_cacheDir);
-
-                string path = GetCachePath(cacheKey);
-                // Use GUID-based temp file name to avoid collision even if lock is bypassed
-                tempPath = path + "." + Guid.NewGuid().ToString("N").Substring(0, 8) + ".tmp";
-
-                try
+                using (var fs = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None, 65536))
+                using (var writer = new BinaryWriter(fs, Encoding.UTF8))
                 {
-                    using (var fs = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None, 65536))
-                    using (var writer = new BinaryWriter(fs, Encoding.UTF8))
+                    // Write header
+                    writer.Write(Magic);
+                    writer.Write(FormatVersion);
+                    writer.Write((uint)entries.Count);
+                    writer.Write(new byte[6]); // Reserved
+
+                    // Write entries
+                    foreach (var e in entries)
                     {
-                        // Write header
-                        writer.Write(Magic);
-                        writer.Write(FormatVersion);
-                        writer.Write((uint)entries.Count);
-                        writer.Write(new byte[6]); // Reserved
+                        writer.Write(e.FileReferenceNumber);
+                        writer.Write(e.ParentFileReferenceNumber);
+                        writer.Write(e.Size);
+                        writer.Write(e.ModifiedDate.ToBinary());
 
-                        // Write entries
-                        foreach (var e in entries)
-                        {
-                            writer.Write(e.FileReferenceNumber);
-                            writer.Write(e.ParentFileReferenceNumber);
-                            writer.Write(e.Size);
-                            writer.Write(e.ModifiedDate.ToBinary());
+                        byte flags = 0;
+                        if (e.IsDirectory) flags |= 0x01;
+                        writer.Write(flags);
 
-                            byte flags = 0;
-                            if (e.IsDirectory) flags |= 0x01;
-                            writer.Write(flags);
-
-                            byte[] nameBytes = Encoding.UTF8.GetBytes(e.Name ?? string.Empty);
-                            writer.Write((ushort)nameBytes.Length);
-                            writer.Write(nameBytes);
-                        }
-
-                        writer.Flush();
-                        fs.Flush(true);
+                        byte[] nameBytes = Encoding.UTF8.GetBytes(e.Name ?? string.Empty);
+                        writer.Write((ushort)nameBytes.Length);
+                        writer.Write(nameBytes);
                     }
 
-                    // Atomic replace
-                    if (File.Exists(path))
-                        File.Delete(path);
-                    File.Move(tempPath, path);
+                    writer.Flush();
+                    fs.Flush(true);
                 }
-                finally
-                {
-                    try { if (tempPath != null && File.Exists(tempPath)) File.Delete(tempPath); }
-                    catch { }
-                }
-            }
-            catch (Exception ex)
-            {
-                LogError("Save", cacheKey, ex);
-            }
-        }
 
-        public void Delete(string cacheKey)
-        {
-            try
-            {
-                string path = GetCachePath(cacheKey);
-                if (File.Exists(path))
-                    File.Delete(path);
+                // 置き換えが済むまで正規の名前に旧版が残る。旧版が無い（FileNotFound）ときだけ移動する
+                try { File.Replace(tempPath, path, null, true); }
+                catch (FileNotFoundException) { File.Move(tempPath, path); }
             }
-            catch { }
+            finally
+            {
+                try { if (File.Exists(tempPath)) File.Delete(tempPath); }
+                catch { }
+            }
         }
 
         private void LogError(string operation, string cacheKey, Exception ex)

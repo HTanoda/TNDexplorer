@@ -286,6 +286,11 @@ namespace TNDexplorer.ViewModels
             set => SetProperty(ref _contentSearchIncludeFilename, value);
         }
 
+        /// <summary>
+        /// コンストラクターで設定ファイルを読めなかった（既定値で開いている）。true なら画面を開かない。
+        /// </summary>
+        public bool LoadFailed => _settings.LoadFailed;
+
         public RelayCommand RefreshDrivesCommand { get; }
         public RelayCommand SaveCommand { get; }
         public RelayCommand ClearSearchHistoryCommand { get; }

@@ -92,6 +92,14 @@ namespace TNDexplorer
 
             mainVm.RequestOpenSettings += () =>
             {
+                if (!_indexManager.TargetsRegistered)
+                {
+                    MessageBox.Show(
+                        "起動時の準備中です。少し待ってから開いてください",
+                        "設定", MessageBoxButton.OK, MessageBoxImage.Information);
+                    return;
+                }
+
                 var settingsVm = new SettingsViewModel(settingsService);
                 if (settingsVm.LoadFailed)
                 {

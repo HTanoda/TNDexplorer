@@ -25,7 +25,7 @@ namespace TNDexplorer.Core
             = new ConcurrentDictionary<ulong, FileEntry>();
 
         // Drive letter mapping
-        private readonly string[] _driveLetters = new string[26];
+        private readonly string[] _driveLetters = new string[256];
 
         // Path cache for resolved full paths
         private readonly ConcurrentDictionary<ulong, string> _pathCache

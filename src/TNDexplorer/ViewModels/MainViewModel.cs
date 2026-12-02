@@ -694,7 +694,7 @@ namespace TNDexplorer.ViewModels
             IsIndexing = true;
             StatusText = "インデックスを構築中...";
 
-            await _indexManager.InitializeAsync(_settings).ConfigureAwait(false);
+            await Task.Run(() => _indexManager.InitializeAsync(_settings)).ConfigureAwait(false);
 
             _dispatcher.Invoke(() =>
             {

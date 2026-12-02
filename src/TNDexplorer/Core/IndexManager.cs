@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -37,11 +38,22 @@ namespace TNDexplorer.Core
         private readonly List<MftReader> _mftReaders = new List<MftReader>();
         private readonly List<UsnJournalMonitor> _usnMonitors = new List<UsnJournalMonitor>();
         private CancellationTokenSource _cts;
-        private byte _nextDriveIndex;
+        private int _nextDriveIndex;
+        private int _overLimitTargets;
+        private volatile bool _targetsRegistered;
         private bool _disposed;
 
-        // Track network drive assignments for rescan
-        private readonly Dictionary<string, byte> _networkDriveIndexMap = new Dictionary<string, byte>();
+        private class NetTarget
+        {
+            public byte DriveIndex;
+            public string Label;
+            public string ScanRoot;
+            public string CacheKey;
+        }
+
+        // ネットワークドライブと追加したフォルダ。走査する場所と保存名は登録時に 1 回だけ決め、更新・保存はここから引く
+        private readonly ConcurrentDictionary<byte, NetTarget> _netTargets = new ConcurrentDictionary<byte, NetTarget>();
+
         // Track custom folder assignments for rescan
         private readonly Dictionary<string, byte> _customFolderIndexMap = new Dictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
         // 変更監視用: ドライブごとの watchRoot（相対パス算出の起点）。
@@ -69,6 +81,7 @@ namespace TNDexplorer.Core
         public SearchEngine SearchEngine => _searchEngine;
         public TextExtractor TextExtractor => _textExtractor;
         public IndexingState State { get; private set; } = IndexingState.NotStarted;
+        public bool TargetsRegistered => _targetsRegistered;
         public event EventHandler<IndexingProgressEventArgs> ProgressChanged;
 
         public IndexManager(SettingsService settingsService)
@@ -100,7 +113,11 @@ namespace TNDexplorer.Core
                 var localTasks = new List<Task>();
                 foreach (var drive in settings.LocalDrives.Where(d => d.Enabled))
                 {
-                    byte driveIndex = _nextDriveIndex++;
+                    if (!TryAllocateDriveIndex(out byte driveIndex))
+                    {
+                        AppLog.Warn("IndexManager", $"{drive.DriveLetter}: 対象の上限 (256 件) を超えたため登録しません");
+                        continue;
+                    }
                     _index.SetDriveLetter(driveIndex, drive.DriveLetter);
 
                     localTasks.Add(Task.Run(() => IndexLocalDrive(drive.DriveLetter, driveIndex, _cts.Token)));
@@ -108,71 +125,31 @@ namespace TNDexplorer.Core
 
                 int failedTargets = 0;
 
-                // Index network drives (with cache support)
-                var networkTasks = new List<Task>();
-                foreach (var drive in settings.NetworkDrives.Where(d => d.Enabled))
-                {
-                    byte driveIndex = _nextDriveIndex++;
-                    string rootPath = drive.DriveLetter + "\\";
-                    _index.SetDriveLetter(driveIndex, drive.DriveLetter);
-                    _networkDriveIndexMap[drive.DriveLetter] = driveIndex;
-                    _watchRootByDrive[driveIndex] = rootPath; // "K:\\"
+                // つながらない対象も登録する。つながるかどうかは走査の失敗の区別が受け持つ
+                RegisterNetworkTargets(settings);
 
+                var networkTasks = new List<Task>();
+                foreach (var target in _netTargets.Values)
+                {
                     networkTasks.Add(Task.Run(() =>
                         NetworkDriveDetector.RunImpersonated(() =>
                         {
-                            if (!IndexNetworkDriveWithCache(
-                                rootPath, drive.DriveLetter, driveIndex,
+                            if (!IndexTargetWithCache(
+                                target.ScanRoot, target.Label, target.CacheKey, target.DriveIndex,
                                 settings.ExcludePatterns, _cts.Token))
                                 Interlocked.Increment(ref failedTargets);
                         })));
                 }
 
-                // Index custom folders (filesystem enumeration, with cache support)
-                var customFolderTasks = new List<Task>();
-                if (settings.CustomFolders != null)
-                {
-                    foreach (var folder in settings.CustomFolders.Where(f => f.Enabled))
-                    {
-                        if (string.IsNullOrWhiteSpace(folder.FolderPath)) continue;
-
-                        // ドライブレター→UNCパス変換（管理者セッションではVBS非永続マッピングが見えないため）
-                        string actualPath = ResolveCustomFolderPath(folder.FolderPath);
-
-                        // Directory.Exists must also run under user impersonation
-                        // because the admin session lacks NAS credentials
-                        bool exists = false;
-                        NetworkDriveDetector.RunImpersonated(() =>
-                        {
-                            exists = System.IO.Directory.Exists(actualPath);
-                        });
-                        if (!exists) continue;
-
-                        byte driveIndex = _nextDriveIndex++;
-                        // Use folder path as a pseudo drive letter
-                        string pseudoDrive = actualPath;
-                        _index.SetDriveLetter(driveIndex, pseudoDrive);
-                        _customFolderIndexMap[folder.FolderPath] = driveIndex;
-                        _watchRootByDrive[driveIndex] = actualPath;
-
-                        string rootPath = actualPath;
-                        customFolderTasks.Add(Task.Run(() =>
-                            NetworkDriveDetector.RunImpersonated(() =>
-                            {
-                                if (!IndexCustomFolderWithCache(
-                                    rootPath, driveIndex,
-                                    settings.ExcludePatterns, _cts.Token))
-                                    Interlocked.Increment(ref failedTargets);
-                            })));
-                    }
-                }
-
-                await Task.WhenAll(localTasks.Concat(networkTasks).Concat(customFolderTasks)).ConfigureAwait(false);
+                await Task.WhenAll(localTasks.Concat(networkTasks)).ConfigureAwait(false);
 
                 State = IndexingState.Ready;
                 int failedCount = Volatile.Read(ref failedTargets);
+                var notes = new List<string>();
+                if (failedCount > 0) notes.Add($"{failedCount} 件の対象を更新できませんでした");
+                if (_overLimitTargets > 0) notes.Add($"{_overLimitTargets} 件の対象は上限のため登録できませんでした");
                 RaiseProgress(
-                    failedCount > 0 ? $"インデックス構築完了（{failedCount} 件の対象を更新できませんでした）" : "インデックス構築完了",
+                    notes.Count > 0 ? $"インデックス構築完了（{string.Join("、", notes)}）" : "インデックス構築完了",
                     _index.TotalCount, IndexingState.Ready);
 
                 // Start drive change monitoring
@@ -193,6 +170,82 @@ namespace TNDexplorer.Core
                 State = IndexingState.Error;
                 RaiseProgress($"エラー: {ex.Message}", _index.TotalCount, IndexingState.Error);
             }
+            finally
+            {
+                // 立たないと設定画面が開けず、誤った設定を直す手段が無くなる
+                _targetsRegistered = true;
+            }
+        }
+
+        /// <summary>
+        /// 旧形式のネットワークドライブと追加したフォルダを、番号の割り当てと表への登録だけ行う。ファイルにもネットワークにも触らない。
+        /// </summary>
+        private void RegisterNetworkTargets(AppSettings settings)
+        {
+            try
+            {
+                foreach (var drive in settings.NetworkDrives.Where(d => d.Enabled))
+                {
+                    if (!TryAllocateDriveIndex(out byte driveIndex))
+                    {
+                        AppLog.Warn("IndexManager", $"{drive.DriveLetter}: 対象の上限 (256 件) を超えたため登録しません");
+                        continue;
+                    }
+                    string rootPath = drive.DriveLetter + "\\";
+                    _index.SetDriveLetter(driveIndex, drive.DriveLetter);
+                    _watchRootByDrive[driveIndex] = rootPath;
+                    _netTargets[driveIndex] = new NetTarget
+                    {
+                        DriveIndex = driveIndex,
+                        Label = drive.DriveLetter,
+                        ScanRoot = rootPath,
+                        CacheKey = drive.DriveLetter,
+                    };
+                }
+
+                if (settings.CustomFolders == null) return;
+                foreach (var folder in settings.CustomFolders.Where(f => f.Enabled))
+                {
+                    if (string.IsNullOrWhiteSpace(folder.FolderPath)) continue;
+                    if (!TryAllocateDriveIndex(out byte driveIndex))
+                    {
+                        AppLog.Warn("IndexManager", $"{folder.FolderPath}: 対象の上限 (256 件) を超えたため登録しません");
+                        continue;
+                    }
+
+                    // ドライブレター→UNCパス変換（管理者セッションではVBS非永続マッピングが見えないため）
+                    string actualPath = ResolveCustomFolderPath(folder.FolderPath);
+                    _index.SetDriveLetter(driveIndex, actualPath);
+                    _customFolderIndexMap[folder.FolderPath] = driveIndex;
+                    _watchRootByDrive[driveIndex] = actualPath;
+                    _netTargets[driveIndex] = new NetTarget
+                    {
+                        DriveIndex = driveIndex,
+                        Label = folder.FolderPath,
+                        ScanRoot = WithTrailingSlash(actualPath),
+                        CacheKey = GetCustomFolderCacheKey(actualPath),
+                    };
+                }
+            }
+            finally
+            {
+                _targetsRegistered = true;
+            }
+        }
+
+        /// <summary>
+        /// 番号は 1 バイト。使い切ったら false を返し、登録できなかった件数を数える（何もしないと 0 に戻って別の対象と混ざる）。
+        /// </summary>
+        private bool TryAllocateDriveIndex(out byte driveIndex)
+        {
+            if (_nextDriveIndex > byte.MaxValue)
+            {
+                driveIndex = 0;
+                _overLimitTargets++;
+                return false;
+            }
+            driveIndex = (byte)_nextDriveIndex++;
+            return true;
         }
 
         /// <summary>
@@ -249,36 +302,11 @@ namespace TNDexplorer.Core
         {
             if (_cts == null || _cts.IsCancellationRequested) return;
             if (_currentSettings == null) return;
+            if (!_netTargets.TryGetValue(driveIndex, out NetTarget target)) return;
 
-            // ネットワークドライブ？
-            foreach (var drive in _currentSettings.NetworkDrives)
-            {
-                if (_networkDriveIndexMap.TryGetValue(drive.DriveLetter, out byte di) && di == driveIndex)
-                {
-                    string rootPath = drive.DriveLetter + "\\";
-                    Task.Run(() => NetworkDriveDetector.RunImpersonated(() =>
-                        RescanNetworkDrive(rootPath, drive.DriveLetter, driveIndex,
-                            _currentSettings.ExcludePatterns, _cts.Token)));
-                    return;
-                }
-            }
-
-            // カスタムフォルダ？
-            if (_currentSettings.CustomFolders != null)
-            {
-                foreach (var folder in _currentSettings.CustomFolders)
-                {
-                    if (string.IsNullOrWhiteSpace(folder.FolderPath)) continue;
-                    if (_customFolderIndexMap.TryGetValue(folder.FolderPath, out byte di) && di == driveIndex)
-                    {
-                        string cacheKey = GetCustomFolderCacheKey(folder.FolderPath);
-                        Task.Run(() => NetworkDriveDetector.RunImpersonated(() =>
-                            RescanCustomFolder(folder.FolderPath, cacheKey, driveIndex,
-                                _currentSettings.ExcludePatterns, _cts.Token)));
-                        return;
-                    }
-                }
-            }
+            Task.Run(() => NetworkDriveDetector.RunImpersonated(() =>
+                RescanTarget(target.ScanRoot, target.Label, target.CacheKey, target.DriveIndex,
+                    _currentSettings.ExcludePatterns, _cts.Token)));
         }
 
         private void StartRescanScheduler(AppSettings settings)
@@ -449,12 +477,6 @@ namespace TNDexplorer.Core
         /// </summary>
         private static readonly TimeSpan MaxCacheAge = TimeSpan.FromDays(7);
 
-        private bool IndexNetworkDriveWithCache(string rootPath, string driveLetter,
-            byte driveIndex, IReadOnlyList<string> excludePatterns, CancellationToken ct)
-        {
-            return IndexTargetWithCache(rootPath, driveLetter, driveLetter, driveIndex, excludePatterns, ct);
-        }
-
         /// <summary>
         /// 保存データがあれば読み込み、無ければ走査する。7 日を過ぎた保存データは消さずに読み込んでからリスキャンする。
         /// 走査やリスキャンに失敗したら false。
@@ -533,7 +555,9 @@ namespace TNDexplorer.Core
                     lock (_unsavedPartial) { _unsavedPartial.Add(driveIndex); }
                     AppLog.Warn("NetworkScan", $"{label}: 初回走査が接続の失敗で中断したため、保存データを書きません ({entries.Count} 件)");
                     RaiseProgress(
-                        $"{label} は一部だけ読み取りました ({entries.Count:N0} 件)。接続を確認してください",
+                        entries.Count == 0
+                            ? $"{label} に接続できませんでした。接続を確認してください"
+                            : $"{label} は一部だけ読み取りました ({entries.Count:N0} 件)。接続を確認してください",
                         _index.TotalCount,
                         IndexingState.Indexing);
                     return false;
@@ -557,12 +581,6 @@ namespace TNDexplorer.Core
                     IndexingState.Indexing);
                 return false;
             }
-        }
-
-        private bool RescanNetworkDrive(string rootPath, string driveLetter,
-            byte driveIndex, IReadOnlyList<string> excludePatterns, CancellationToken ct)
-        {
-            return RescanTarget(rootPath, driveLetter, driveLetter, driveIndex, excludePatterns, ct);
         }
 
         /// <summary>
@@ -627,29 +645,6 @@ namespace TNDexplorer.Core
             {
                 lock (_rescanGuardLock) { _rescanInProgress.Remove(driveIndex); }
             }
-        }
-
-        /// <summary>
-        /// Index a custom folder with cache support (same pattern as network drives).
-        /// Uses the folder path as the cache key.
-        /// </summary>
-        private bool IndexCustomFolderWithCache(string rootPath, byte driveIndex,
-            IReadOnlyList<string> excludePatterns, CancellationToken ct)
-        {
-            return IndexTargetWithCache(WithTrailingSlash(rootPath), rootPath, GetCustomFolderCacheKey(rootPath),
-                driveIndex, excludePatterns, ct);
-        }
-
-        private bool IndexCustomFolder(string rootPath, string cacheKey, byte driveIndex,
-            IReadOnlyList<string> excludePatterns, CancellationToken ct)
-        {
-            return IndexTarget(WithTrailingSlash(rootPath), rootPath, cacheKey, driveIndex, excludePatterns, ct);
-        }
-
-        private bool RescanCustomFolder(string rootPath, string cacheKey, byte driveIndex,
-            IReadOnlyList<string> excludePatterns, CancellationToken ct)
-        {
-            return RescanTarget(WithTrailingSlash(rootPath), rootPath, cacheKey, driveIndex, excludePatterns, ct);
         }
 
         private static string WithTrailingSlash(string path)
@@ -745,44 +740,17 @@ namespace TNDexplorer.Core
 
             var tasks = new List<Task<bool>>();
 
-            // Rescan network drives
-            foreach (var drive in _currentSettings.NetworkDrives.Where(d => d.Enabled))
+            foreach (var target in _netTargets.Values)
             {
-                if (_networkDriveIndexMap.TryGetValue(drive.DriveLetter, out byte driveIndex))
+                tasks.Add(Task.Run(() =>
                 {
-                    string rootPath = drive.DriveLetter + "\\";
-                    tasks.Add(Task.Run(() =>
-                    {
-                        bool ok = false;
-                        NetworkDriveDetector.RunImpersonated(() =>
-                            ok = RescanNetworkDrive(
-                                rootPath, drive.DriveLetter, driveIndex,
-                                _currentSettings.ExcludePatterns, _cts.Token));
-                        return ok;
-                    }));
-                }
-            }
-
-            // Rescan custom folders
-            if (_currentSettings.CustomFolders != null)
-            {
-                foreach (var folder in _currentSettings.CustomFolders.Where(f => f.Enabled))
-                {
-                    if (string.IsNullOrWhiteSpace(folder.FolderPath)) continue;
-                    if (_customFolderIndexMap.TryGetValue(folder.FolderPath, out byte driveIndex))
-                    {
-                        string cacheKey = GetCustomFolderCacheKey(folder.FolderPath);
-                        tasks.Add(Task.Run(() =>
-                        {
-                            bool ok = false;
-                            NetworkDriveDetector.RunImpersonated(() =>
-                                ok = RescanCustomFolder(
-                                    folder.FolderPath, cacheKey, driveIndex,
-                                    _currentSettings.ExcludePatterns, _cts.Token));
-                            return ok;
-                        }));
-                    }
-                }
+                    bool ok = false;
+                    NetworkDriveDetector.RunImpersonated(() =>
+                        ok = RescanTarget(
+                            target.ScanRoot, target.Label, target.CacheKey, target.DriveIndex,
+                            _currentSettings.ExcludePatterns, _cts.Token));
+                    return ok;
+                }));
             }
 
             if (tasks.Count == 0)
@@ -841,9 +809,13 @@ namespace TNDexplorer.Core
             if (_cts == null || _cts.IsCancellationRequested) return;
             if (_currentSettings == null) return;
             if (string.IsNullOrWhiteSpace(folderPath)) return;
-            if (!_customFolderIndexMap.TryGetValue(folderPath, out byte driveIndex)) return;
+            if (!_customFolderIndexMap.TryGetValue(folderPath, out byte driveIndex)
+                || !_netTargets.TryGetValue(driveIndex, out NetTarget target))
+            {
+                RaiseProgress($"{folderPath} は、設定を保存してアプリを起動し直すと更新できます", _index.TotalCount, State);
+                return;
+            }
 
-            string cacheKey = GetCustomFolderCacheKey(folderPath);
             Task.Run(() =>
             {
                 RaiseProgress($"{folderPath} を更新中...", _index.TotalCount, IndexingState.Indexing);
@@ -851,7 +823,7 @@ namespace TNDexplorer.Core
                 try
                 {
                     NetworkDriveDetector.RunImpersonated(() =>
-                        ok = RescanCustomFolder(folderPath, cacheKey, driveIndex,
+                        ok = RescanTarget(target.ScanRoot, target.Label, target.CacheKey, target.DriveIndex,
                             _currentSettings.ExcludePatterns, _cts.Token));
                 }
                 catch (Exception ex)
@@ -925,39 +897,13 @@ namespace TNDexplorer.Core
         {
             try
             {
-                // Save network drive caches
-                if (_currentSettings?.NetworkDrives != null)
+                foreach (var target in _netTargets.Values)
                 {
-                    foreach (var drive in _currentSettings.NetworkDrives.Where(d => d.Enabled))
+                    if (IsUnsavedPartial(target.DriveIndex)) continue;
+                    var entries = _index.GetEntriesForDrive(target.DriveIndex);
+                    if (entries.Count > 0)
                     {
-                        if (_networkDriveIndexMap.TryGetValue(drive.DriveLetter, out byte driveIndex)
-                            && !IsUnsavedPartial(driveIndex))
-                        {
-                            var entries = _index.GetEntriesForDrive(driveIndex);
-                            if (entries.Count > 0)
-                            {
-                                SaveCacheWithRetry(drive.DriveLetter, entries);
-                            }
-                        }
-                    }
-                }
-
-                // Save custom folder caches
-                if (_currentSettings?.CustomFolders != null)
-                {
-                    foreach (var folder in _currentSettings.CustomFolders.Where(f => f.Enabled))
-                    {
-                        if (string.IsNullOrWhiteSpace(folder.FolderPath)) continue;
-                        if (_customFolderIndexMap.TryGetValue(folder.FolderPath, out byte driveIndex)
-                            && !IsUnsavedPartial(driveIndex))
-                        {
-                            var entries = _index.GetEntriesForDrive(driveIndex);
-                            if (entries.Count > 0)
-                            {
-                                string cacheKey = GetCustomFolderCacheKey(folder.FolderPath);
-                                SaveCacheWithRetry(cacheKey, entries);
-                            }
-                        }
+                        SaveCacheWithRetry(target.CacheKey, entries);
                     }
                 }
             }

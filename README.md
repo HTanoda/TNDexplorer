@@ -136,7 +136,7 @@ MSBuild.exe TNDexplorer.sln -p:Configuration=Release "-p:Platform=Any CPU"
 
 ## 更新履歴
 
-最新版は **v1.3.1.2** (2026-07-15) です。詳細な履歴は [README.txt](README.txt) の「更新履歴」を参照してください。
+最新版は **v1.3.1.3** (2026-12-03) です。詳細な履歴は [README.txt](README.txt) の「更新履歴」を参照してください。
 
 ## ライセンス
 
